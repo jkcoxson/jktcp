@@ -853,8 +853,11 @@ impl Adapter {
         // Advertise window scaling so the peer can scale its window field.
         let wscale = crate::packets::window_scale_option(OUR_WSCALE);
         // Advertise our MSS so the peer sizes its segments to the transport's
-        // MTU instead of falling back to its default.
-        let mss = crate::packets::mss_option(self.mss.min(u16::MAX as usize) as u16);
+        // MTU instead of falling back to its default. Capped so the largest
+        // packet the peer may send (IPv6 header + maximal TCP header + MSS)
+        // still fits `read_buf`.
+        let max_mss = self.read_buf.len() - 40 - 60;
+        let mss = crate::packets::mss_option(self.mss.min(max_mss) as u16);
         let options = [
             mss[0], mss[1], mss[2], mss[3], wscale[0], wscale[1], wscale[2],
         ];
@@ -1685,5 +1688,27 @@ mod tests {
             Some(OUR_WSCALE),
             "window scale must still be advertised alongside MSS"
         );
+    }
+
+    /// An MSS larger than the read buffer can hold is advertised as the
+    /// largest value that still fits.
+    #[tokio::test]
+    async fn advertised_mss_is_capped_to_read_buffer() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, _test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(1 << 20);
+
+        let connect_fut = adapter.connect(PEER_PORT);
+        let (_unused, syn) = tokio::join!(connect_fut, async { read_pkt(&mut test_rx).await });
+
+        let advertised = u16::from_be_bytes([syn.options[2], syn.options[3]]);
+        assert_eq!(advertised as usize, 65536 - 40 - 60);
     }
 }
