@@ -671,6 +671,13 @@ impl TcpPacket {
     }
 }
 
+/// Build a TCP Maximum Segment Size option
+pub fn mss_option(mss: u16) -> [u8; 4] {
+    // kind=2, length=4, mss (big-endian)
+    let mss = mss.to_be_bytes();
+    [2, 4, mss[0], mss[1]]
+}
+
 /// Build a TCP Window Scale option
 pub fn window_scale_option(shift: u8) -> [u8; 3] {
     // kind=3, length=3, shift_count

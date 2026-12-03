@@ -201,7 +201,9 @@ impl Adapter {
         }
     }
 
-    /// Set the Maximum Segment Size (MSS) for outbound TCP segments.
+    /// Set the Maximum Segment Size (MSS) for outbound TCP segments. The same
+    /// value is advertised to the peer in the SYN, so it also bounds inbound
+    /// segments.
     ///
     /// This should be `MTU - 40 (IPv6 header) - 20 (TCP header)` for the
     /// tunnel you are using. Defaults to 1220 (based on IPv6 min MTU 1280).
@@ -850,6 +852,12 @@ impl Adapter {
         };
         // Advertise window scaling so the peer can scale its window field.
         let wscale = crate::packets::window_scale_option(OUR_WSCALE);
+        // Advertise our MSS so the peer sizes its segments to the transport's
+        // MTU instead of falling back to its default.
+        let mss = crate::packets::mss_option(self.mss.min(u16::MAX as usize) as u16);
+        let options = [
+            mss[0], mss[1], mss[2], mss[3], wscale[0], wscale[1], wscale[2],
+        ];
         let tcp = TcpPacket::create(
             self.host_ip,
             self.peer_ip,
@@ -862,7 +870,7 @@ impl Adapter {
                 ..Default::default()
             },
             u16::MAX - 1,
-            &wscale,
+            &options,
             &[],
         );
         let ip = self.ip_wrap(&tcp);
@@ -1645,6 +1653,37 @@ mod tests {
         assert!(
             second_read.is_empty(),
             "duplicate payload must not be re-buffered"
+        );
+    }
+
+    /// Our outbound SYN advertises the configured MSS (RFC 9293 3.7.1), and
+    /// still carries the Window Scale option after it.
+    #[tokio::test]
+    async fn syn_advertises_mss() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, _test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(8000);
+
+        let connect_fut = adapter.connect(PEER_PORT);
+        let (_unused, syn) = tokio::join!(connect_fut, async { read_pkt(&mut test_rx).await });
+
+        assert!(syn.flags.syn, "first packet must be SYN");
+        assert_eq!(
+            syn.options[..4],
+            [2, 4, 0x1f, 0x40],
+            "SYN should start with an MSS option of 8000"
+        );
+        assert_eq!(
+            crate::packets::parse_window_scale(&syn.options),
+            Some(OUR_WSCALE),
+            "window scale must still be advertised alongside MSS"
         );
     }
 }
