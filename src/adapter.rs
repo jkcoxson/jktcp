@@ -834,7 +834,44 @@ impl Adapter {
         if let Some(hp) = ack_me {
             self.ack(hp).await?;
         }
+        if !res.flags.rst && !self.states.contains_key(&res.destination_port) {
+            self.refuse(&res).await?;
+        }
         Ok(())
+    }
+
+    /// Answers RST to a segment of a connection this side does not have (RFC 9293, 3.10.7.1), so the
+    /// peer lets go of its half. `close` forgets the connection as soon as it sends the FIN: a peer
+    /// that still writes would otherwise keep it open and retransmit into silence.
+    async fn refuse(&mut self, segment: &TcpPacket) -> Result<(), std::io::Error> {
+        let length = segment.payload.len() as u32
+            + u32::from(segment.flags.syn)
+            + u32::from(segment.flags.fin);
+        // With an ACK the reset takes its number and carries none; without one it acknowledges the segment.
+        let (seq, ack) = if segment.flags.ack {
+            (segment.acknowledgment_number, 0)
+        } else {
+            (0, segment.sequence_number.wrapping_add(length))
+        };
+        let tcp = TcpPacket::create(
+            self.host_ip,
+            self.peer_ip,
+            segment.destination_port,
+            segment.source_port,
+            seq,
+            ack,
+            TcpFlags {
+                rst: true,
+                ack: !segment.flags.ack,
+                ..Default::default()
+            },
+            0,
+            &[],
+            &[],
+        );
+        let ip = self.ip_wrap(&tcp);
+        self.log_packet(&ip)?;
+        self.send_packet(ip).await
     }
 
     // -----------------------------------------------------------------------
@@ -1646,5 +1683,51 @@ mod tests {
             second_read.is_empty(),
             "duplicate payload must not be re-buffered"
         );
+    }
+
+    /// A segment for a connection already closed here is answered with RST, and a RST with nothing.
+    ///
+    #[tokio::test]
+    async fn a_segment_of_a_closed_connection_is_reset() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        adapter.close(hp).await.unwrap();
+        let fin = read_pkt(&mut test_rx).await;
+        assert!(fin.flags.fin);
+
+        for flags in [
+            TcpFlags {
+                rst: true,
+                ..Default::default()
+            },
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+        ] {
+            let late = tcp_seg(hp, PEER_ISN + 1, fin.sequence_number + 1, flags, b"late");
+            adapter
+                .process_tcp_packet_from_payload(&late)
+                .await
+                .unwrap();
+        }
+        adapter.write_buffer_flush().await.unwrap();
+
+        // Only the data segment is answered.
+        let reset = read_pkt(&mut test_rx).await;
+        assert!(reset.flags.rst && !reset.flags.ack);
+        assert_eq!((reset.source_port, reset.destination_port), (hp, PEER_PORT));
+        assert_eq!(reset.sequence_number, fin.sequence_number + 1);
+        drop(adapter);
+        let mut rest = Vec::new();
+        test_rx.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
     }
 }
